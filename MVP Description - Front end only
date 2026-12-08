@@ -1,0 +1,190 @@
+# MVP Description
+
+Last updated: 3 Dec 2026 · Author: Rishabh Tanwar
+
+The PriceDuel MVP is a clickable, front-end-only prototype. Testers create, join and settle play-money bets on where a stock or crypto price will land, on one device with simulated prices. It answers one question before any backend is built: do people understand and enjoy the closest-call betting loop?
+
+## 1. Problem
+
+People make confident calls on where prices are heading, but have no simple, fair way to put a friendly stake on a call and settle it automatically. This is a hypothesis from the product spec; the MVP exists to test it.
+
+**What goes wrong today**
+
+- **Calls go unsettled.** "NVIDIA will be at $200 in January" is said in a group chat or at the office, then forgotten or argued over (no source: problem hypothesis).
+- **Settling by hand is messy.** Which price counts, on which day, and who holds the stakes? Even the date is a trap: 2 Jan 2027 is a Saturday and NYSE is closed on Friday 1 Jan 2027, so a "2 January" stock call is really decided by the 31 Dec 2026 close ([NYSE holidays](https://www.nyse.com/markets/hours-calendars)).
+- **Groups make it harder.** With three or more people, "closest wins" needs tie and rounding rules that nobody works out over chat.
+- **The real-money route is closed in India.** The Online Gaming Act, 2025 prohibits offering online money games, and counts credits bought with money as "other stakes" ([Act, s.2(1)(j) and s.5](https://www.indiacode.nic.in/bitstream/123456789/22148/1/a2025-32.pdf)).
+
+**Who has the problem (assumed, to be validated by the MVP)**
+
+- Friends and colleagues who follow stocks or crypto and already debate prices.
+- Market communities, such as investing clubs and online groups, that want a light competitive game.
+
+## 2. Solution
+
+PriceDuel is a play-money app where 2 to 10 people each stake the same credits on a price at a set time. The closest prediction wins the pot, settled automatically against an official price.
+
+**How it works**
+
+1. A player picks a stock or crypto asset and a settlement date.
+2. Each player names a price and stakes the same number of credits, which the app holds.
+3. Entries close at the lock time (default 24 hours before settlement) or when the bet is full.
+4. At settlement the official price decides: the closest pick wins the pot, and exact ties split it.
+
+Example from the brief: A picks $200, B picks $150, and the price lands at $176. A is $24 away, B is $26 away, so A wins.
+
+**Key design choices**
+
+| Element | MVP choice | Why |
+| --- | --- | --- |
+| Credits | Play money: 1,000 free at sign-up plus a 100-credit daily claim; never cashed out | Stays clear of India's ban on online money games ([Act, s.5](https://www.indiacode.nic.in/bitstream/123456789/22148/1/a2025-32.pdf)) |
+| Buying credits | Built but switched off | The Act treats bought credits as "other stakes" (s.2(1)(j)); needs legal sign-off first |
+| Finding opponents | Private invite link, or a public board anyone can join | Covers friends and strangers |
+| Winner | Smallest distance to the reference price; exact ties split the pot | Simple to explain on one screen |
+| Reference price | Stocks: official close on or before the settlement date. Crypto: price at a set UTC time | Removes the "which price?" argument |
+| Fairness | Public bets hide picks until lock; entries close 24 h before settlement | Stops late joiners squeezing between visible picks |
+| Reward | Leaderboard by net credits won and by accuracy | Gives status in place of cash |
+
+**What the prototype must prove**
+
+- Testers can create and share a bet in under 2 minutes without help; target 8 of 10 testers (my target, from the spec).
+- Testers can explain who won and why from the result screen alone.
+- The screens and the API contract are stable enough that a backend can be added without redesign.
+
+## 3. Core MVP Flows
+
+Six flows carry a bet from sign-up to payout. Because the prototype runs on one device, a tester plays every role: a demo panel switches between players and jumps a simulated clock to lock and settlement, so a whole bet runs in minutes.
+
+A bet goes from first pick to payout without anyone settling it by hand:
+
+```mermaid
+flowchart TD
+    A["Get started<br/>sign up, 18+ check,<br/>1,000 free credits"] --> B["Create a bet<br/>asset, date, stake<br/>and your price pick"]
+    B --> C["Share or post<br/>private invite link<br/>or public board"]
+    C --> D["Others join<br/>each names a price;<br/>equal stakes held"]
+    D --> E["Lock<br/>at lock time or<br/>when the bet fills"]
+    E --> F["Settle<br/>official price in;<br/>closest pick wins"]
+    F --> G["Results<br/>credits paid, picks<br/>ranked, leaderboard"]
+    E -- "fewer than 2 entries" --> X["Cancelled<br/>all stakes refunded"]
+    F -. "exception" .-> R["Admin review<br/>resolve with price,<br/>or void and refund"]
+    R -. "resolved" .-> G
+    style G stroke-width:3px
+```
+
+Dashed paths are the exceptions an admin handles; every other step runs automatically.
+
+### A · Get started
+
+1. Sign up with email, username and password.
+2. Confirm age 18+ and accept the terms, including "credits have no cash value".
+3. Receive 1,000 credits and land on Home.
+
+**Done when:** the wallet shows 1,000 credits.
+
+### B · Create a bet
+
+1. Pick an asset, then a settlement date; the app shows which close decides it.
+2. Choose the stake (50 to 1,000 credits) and the maximum players (2 to 10).
+3. Enter your price.
+4. Choose private (invite link) or public, and whether picks stay hidden until lock.
+5. Review and confirm, then share the link.
+
+**Done when:** the bet is open and your stake is held.
+
+### C · Join a bet
+
+1. Open an invite link, or pick a bet from the public board.
+2. Sign in if needed; the app returns you to the bet.
+3. Enter your price; the app rejects values far from the current price or too close to a visible pick.
+4. Confirm.
+
+**Done when:** your entry shows on the bet and your stake is held.
+
+### D · Lock and follow
+
+1. Entries close at the lock time or when the bet fills.
+2. Hidden picks are revealed; live standings show who is closest.
+3. If fewer than 2 people joined, the bet is cancelled and every stake refunded.
+
+**Done when:** every player sees the standings and a countdown to settlement.
+
+### E · Settle and see results
+
+1. The official price arrives and the bet settles.
+2. Players see the price, ranked picks and the winner; credits are paid.
+3. The leaderboard updates; anyone can report a problem within 24 hours.
+
+**Done when:** the winner's wallet shows the payout and the result is final.
+
+### F · Admin fixes an exception
+
+1. A bet appears in the admin queue: missing price, stock split or a dispute.
+2. The admin resolves it with a price and source, or voids it and refunds every stake.
+
+**Done when:** the bet is settled or voided and the action is in the audit log.
+
+## 4. Scope for MVP
+
+The MVP is the v0.1 clickable prototype from the product spec: 22 screens running in a phone browser on simulated data, covering everything needed to take a bet from sign-up to payout.
+
+| Area | In the MVP |
+| --- | --- |
+| Accounts | Sign-up, log-in and onboarding with an 18+ check and terms; sign-in is simulated |
+| Credits | 1,000 at sign-up, 100-credit daily claim, wallet with a full credit history; purchase screen built but switched off |
+| Markets | 20 US stocks and 10 crypto assets on simulated prices, labelled "Simulated"; asset list and price chart |
+| Bets | Create wizard; private invite links; public board with filters; hidden or visible picks; 2 to 10 players; cancel while alone |
+| Settlement | Automatic on a simulated clock; ties split; picks adjusted for stock splits; void with refund; 24-hour dispute window |
+| Social | In-app notifications, leaderboard (net credits and accuracy), public profiles |
+| Responsible play | Daily limits, cool-off and self-exclusion |
+| Admin | Settlement queue, resolve or void a bet, manage assets and users, audit log |
+| Demo tools | Panel to switch players, jump the clock, load test scenarios and force errors |
+| Platform | Mobile-first web app (Next.js and TypeScript); a mock API shaped exactly like the future real one |
+
+**The MVP is done when**
+
+- [ ] Flows A to F work end to end on a phone-sized screen.
+- [ ] 8 of 10 usability testers create and share a bet in under 2 minutes, unaided.
+- [ ] Settlement rules (ties, rounding, splits, non-trading days) pass automated tests.
+- [ ] Key pages meet Google's "good" speed thresholds: LCP of 2.5 s or less, INP of 200 ms or less, CLS of 0.1 or less ([web.dev](https://web.dev/articles/vitals)).
+- [ ] Core screens meet WCAG 2.2 AA accessibility.
+
+## 5. Out of Scope
+
+The biggest exclusion is a real backend: without it, two people on different phones cannot bet against each other, so the MVP tests the experience, not live play. Cash-out is the one item excluded permanently for India, not just deferred.
+
+| Item | Why it is out | Revisit |
+| --- | --- | --- |
+| Cash-out, prizes or anything of money value | Would make PriceDuel an online money game, which the Act prohibits ([Act, s.2(1)(g) and s.5](https://www.indiacode.nic.in/bitstream/123456789/22148/1/a2025-32.pdf)) | Never, for India |
+| Buying credits (switched on) | Bought credits count as "other stakes" under the Act (s.2(1)(j)) | Only after an Indian gaming lawyer signs off |
+| Real backend, database and play across devices | The MVP tests the experience before building infrastructure | Next phase, after usability results |
+| Real sign-in and account security | Not needed on one demo device | With the backend |
+| Live market data | Usually needs a paid, licensed data vendor (no source: general knowledge) | Before any public launch |
+| Push, email and SMS notifications | In-app notifications are enough to test the loop | With the backend |
+| Chat or comments inside a bet | Not needed to test the core loop | After MVP, if testers ask for it |
+| Native iOS and Android apps | The mobile web app reaches every phone | After the live MVP shows demand |
+| Fraud and multi-account detection | Needs server-side signals | Before any public launch |
+| Indian stocks (NSE, BSE) and INR prices | US stocks and crypto first | When Indian market calendars and data are added |
+| Odds, unequal stakes or prize tiers | Keeps the rules simple enough to explain on one screen | After testing the basic rule |
+| KYC (identity checks) | Not needed for play money | Only if a regulator requires it |
+
+## Assumptions
+
+Assumption 1 decides the shape of this MVP: if it is wrong, build a live MVP with a minimal backend instead of a prototype.
+
+| # | Assumption | If it is wrong |
+| --- | --- | --- |
+| 1 | The biggest unknown is whether people want the closest-call loop, not whether it can be built or whether friends come back to it | A live MVP with a small backend, real sign-in and play across phones tests repeat use and real competition; scope grows by those three items |
+| 2 | Testers can follow a bet by switching players on one device | Run moderated sessions with a facilitator playing the other side, or move to the live MVP sooner |
+| 3 | Credits never become worth anything outside the app | PriceDuel becomes an online money game under the Act and cannot launch in India in that form |
+| 4 | 10 usability testers give enough signal at this stage (my assumption) | If results are mixed, run a second round before building the backend |
+| 5 | Simulated prices do not change how testers pick | If testers find them unrealistic, test with recorded historical prices from a licensed source |
+| 6 | The first users are friends, colleagues and market communities who already debate prices | If another group responds better, adjust the asset list, examples and invite flow toward it |
+
+## Sources
+
+- Source document: PriceDuel Front-End Product Spec v0.1 (build version: PriceDuel Front-End PRD)
+- [The Promotion and Regulation of Online Gaming Act, 2025, India Code](https://www.indiacode.nic.in/bitstream/123456789/22148/1/a2025-32.pdf): s.2(1)(g), s.2(1)(j), s.5
+- [NYSE: Holidays and Trading Hours](https://www.nyse.com/markets/hours-calendars)
+- [web.dev: Web Vitals](https://web.dev/articles/vitals)
+
+Statements marked "my target", "my assumption" or "no source" are design choices or hypotheses, not sourced facts.
