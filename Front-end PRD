@@ -1,0 +1,1687 @@
+# PriceDuel MVP
+
+## 1. Project Overview
+
+We're building a play-money price prediction game that answers one question: "Who called it closest?" Two to ten people stake the same number of credits on where a stock or crypto price will be at a set time, for example where NVIDIA will close on 31 Dec 2026. Entries lock before settlement, the app takes one official reference price, and the closest prediction takes the whole pot. The front end focuses on a fast create-and-share flow, clear live standings, and a result screen that explains who won and why. Success is measured by how quickly a new user goes from sign-up to a shared bet (target: under 2 minutes) and whether every participant can explain the result without help.
+
+This is a front-end-only first approach. Do not implement any back-end functionality. All data comes from a mock API (Mock Service Worker) backed by an in-browser mock database, so a real backend can replace it later without UI changes.
+
+**Tech Stack**
+- Next.js (App Router) + TypeScript (strict mode)
+- Tailwind CSS + shadcn/ui (Radix primitives)
+- TanStack Query for server state; React Hook Form + Zod for forms
+- Mock Service Worker (MSW) answering `/api/v1/*` from a seeded in-browser mock database
+- Vitest + Testing Library, Playwright, axe for tests
+- Mobile-first: design at 360 px wide, scale up to desktop
+
+**Play-Money Rules (non-negotiable)**
+- Credits have no cash value and can never be withdrawn, cashed out or exchanged for anything of value
+- New players get 1,000 credits; players can claim 100 free credits every 24 hours
+- Credit purchase screens exist behind `FEATURE_CREDIT_PURCHASE`, which defaults to `false`. Do not enable it (reason: India's [Online Gaming Act, 2025](https://www.indiacode.nic.in/bitstream/123456789/22148/1/a2025-32.pdf) counts credits bought with money as "other stakes")
+- Show "Play money only. Credits have no cash value." at onboarding, on the wallet and in the footer
+- All prices in the app are simulated and labelled "Simulated"
+
+**Out of Scope (v0.1)**
+- Real backend, database, real authentication and payments
+- Live market data (simulated prices only)
+- Push, email and SMS notifications (in-app only); chat or comments inside bets
+- Native iOS and Android apps; KYC; fraud and multi-account detection
+- Cash-out of any kind: never, by design
+
+**Glossary**
+
+| Term | Meaning |
+|------|---------|
+| Bet | One contest on one asset with one settlement time |
+| Creator | The player who opened the bet; also a participant |
+| Entry | One participant's prediction plus stake |
+| Prediction / pick | The price a participant names, in USD |
+| Stake | Credits each participant puts in; equal for everyone in a bet |
+| Pot | Sum of all stakes |
+| Lock time | When entries close |
+| Settlement time | The moment the reference price is taken |
+| Reference price | The single price that decides the bet |
+| Escrow | Credits held from joining until payout or refund |
+| Void | An admin cancels a bet after lock; every stake is refunded |
+
+**Core Bet Rules**
+
+| Rule | Default | Config key |
+|------|---------|------------|
+| Participants | 2 to 10 | `MIN_ENTRIES=2`, `MAX_ENTRIES=10` |
+| Stake | Equal for everyone; presets 50 / 100 / 250 / 500 / 1,000 credits | `STAKE_PRESETS` |
+| Settlement horizon | 2 to 365 days after creation | `MIN_HORIZON_D=2`, `MAX_HORIZON_D=365` |
+| Lock time | 24 h before settlement (creator may pick earlier); a bet also locks the moment it is full | `LOCK_LEAD_H=24` |
+| Prediction visibility | Open (picks shown as they arrive) or Sealed (hidden until lock); public bets default to Sealed | `predictionVisibility` per bet |
+| Minimum gap (Open bets only) | A new pick must be at least 0.5% of the current price away from every existing pick | `MIN_GAP_BPS=50` |
+| Prediction bounds | Above 0 and within 0.1x to 10x the current price; ask to confirm beyond ±50% | `PRED_MIN_X=0.1`, `PRED_MAX_X=10`, `PRED_WARN_PCT=50` |
+| Reference price | Stocks: official close of the last trading session on or before the settlement date. Crypto: price at the chosen UTC time (default 00:00 UTC) | `referenceRule` per bet |
+| Winner | Smallest absolute distance between pick and reference price | — |
+| Ties | Pot split equally; leftover credit from rounding goes to the earliest joiner among the tied | — |
+| Unfilled at lock | Fewer than 2 entries: cancelled, every stake refunded | — |
+| House fee | 0% | `HOUSE_FEE_BPS=0` |
+| Leaving a bet | Not allowed after joining | — |
+
+```typescript
+// Settlement rule (pure function in src/domain/settlement.ts)
+distance = Math.abs(pickMicros - referenceMicros)
+winners = entries with the minimum distance
+payoutPerWinner = Math.floor(pot / winners.length) // remainder to earliest joiner among winners
+```
+
+**Worked examples**
+- A picks $200, B picks $150, stake 100 each. Reference price $176: A is 24 away, B is 26 away, so A receives 200 credits.
+- Same bet, reference price $175: both are 25 away, so each gets 100 back.
+- Settlement date 2 Jan 2027 is a Saturday and NYSE is closed on Friday 1 Jan 2027 ([NYSE holidays](https://www.nyse.com/markets/hours-calendars)), so a stock bet "on 2 Jan" is decided by the Thursday 31 Dec 2026 close. Show this when the bet is created.
+
+**Bet Lifecycle**
+```mermaid
+stateDiagram-v2
+    [*] --> Open
+    Open --> Locked: lock time or full
+    Locked --> Settling: settlement time
+    Settling --> Settled: price published
+    Open --> Cancelled: under 2 entries at lock, or creator cancels alone
+    Locked --> Voided: admin void
+    Settling --> Voided: admin void
+    Settled --> [*]: final after 24 h unless a dispute is upheld
+    Cancelled --> [*]: all stakes refunded
+    Voided --> [*]: all stakes refunded
+```
+
+## 2. User Types and Permissions
+
+**Visitor (Not Signed In)**
+- Can view the landing page, public bet board, public bet details, markets, leaderboard, profiles and static pages (all read-only)
+- Any action (create, join, claim) redirects to `/login?returnTo=<current path>`
+
+**Player (Signed-In, 18+, Terms Accepted)**
+- Gets 1,000 credits at sign-up and can claim 100 credits every 24 hours
+- Can create private or public bets, join bets and share invite links
+- Can view own wallet history, notifications and settings
+- Can set play limits, a cool-off or self-exclusion
+
+**Creator (a Player, on a bet they created)**
+- Can edit the bet title and note until a second player joins
+- Can cancel the bet only while they are the only entrant
+- Can share the invite link
+
+**Participant (a Player with an entry in a bet)**
+- Sees only their own pick on Sealed bets until lock; sees every pick after lock
+- Can share the invite link if the creator allows it
+- Cannot withdraw an entry after joining
+
+**Restricted Player (account state)**
+- Reasons: `DAILY_LIMIT`, `COOL_OFF`, `SELF_EXCLUDED`, `SUSPENDED`, each with its own message and end date
+- Can view everything and keeps open entries, which still lock and settle normally
+- Cannot claim credits, create bets or join bets
+
+**Admin**
+- Separate console under `/admin`; admin accounts cannot enter bets
+- Can see Sealed picks before lock (every view is logged)
+- Can resolve, void or re-settle bets, manage assets and users, adjust credits with a reason, and read the audit log
+
+**Permission Matrix**
+
+| Feature | Visitor | Player | Creator (own bet) | Participant (own entry) | Restricted | Admin |
+|---------|---------|--------|-------------------|-------------------------|------------|-------|
+| Browse landing, markets, public board, leaderboard | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| View a public bet | Read-only | ✅ | ✅ | ✅ | ✅ | ✅ |
+| View a private bet | ❌ | With invite link | ✅ | ✅ | If participant | ✅ |
+| See Sealed picks before lock | ❌ | ❌ | Own pick only | Own pick only | Own pick only | ✅ (logged) |
+| Claim free credits | ❌ | ✅ | ✅ | ✅ | ❌ | ❌ |
+| Buy credits | ❌ | Only if flag on | Only if flag on | Only if flag on | ❌ | ❌ |
+| Create a bet | ❌ | ✅ | — | — | ❌ | ❌ |
+| Join a bet | Sign-in prompt | ✅ | Already in | Already in | ❌ | ❌ |
+| Edit bet title and note | ❌ | ❌ | Until a 2nd player joins | ❌ | ❌ | ✅ |
+| Cancel a bet | ❌ | ❌ | While sole entrant | ❌ | ❌ | Void before Settled |
+| Share invite link | ❌ | ❌ | ✅ | If creator allows | ✅ | ✅ |
+| Report a bet or player | ❌ | ✅ | ✅ | ✅ | ✅ | — |
+| Resolve a bet, override reference price | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
+| Manage assets, users, credit adjustments, audit log | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
+
+Enforce permissions in the UI with one policy function, `can(user, action, resource)` in `src/domain/permissions.ts`. UI checks are for user experience only; the backend must repeat every check later, ideally by importing the same file.
+
+## 3. Navigation and Information Architecture
+
+**Primary Navigation Structure: Bottom Tab Bar (Mobile) / Left Rail (Desktop)**
+
+All signed-in players see:
+- Home (dashboard)
+- Explore (public open bets)
+- Create (raised centre button, opens the create wizard)
+- My Bets
+- Wallet
+
+Top bar: page title, notification bell with unread count, avatar menu (Profile, Settings, Help, Log out). The desktop rail also shows Markets and Leaderboard.
+
+Admins see (separate sidebar under `/admin`):
+- Overview
+- Settlements
+- Bets
+- Assets
+- Users
+- Audit Log
+
+**Route Hierarchy**
+```
+/ (root) - Landing Page (marketing; signed-in players redirect to /home)
+/signup - Sign Up Page
+/login - Log In Page (?returnTo=)
+/onboarding - Onboarding (age check, terms, first credits)
+/home - Home Dashboard
+/explore - Public Open Bets (?class=&stake=&locks=&spots=&sort=)
+/bets/new - Create Bet Wizard (?symbol=NVDA)
+/bets/:betId - Bet Detail (every bet state)
+/join/:inviteCode - Invite Landing
+/my-bets - My Bets (?tab=open|locked|settled|cancelled)
+/markets - Markets List (?class=stock|crypto&q=)
+/markets/:symbol - Asset Detail
+/wallet - Wallet and Credit History
+/wallet/get-credits - Daily Claim (credit packs only if flag on)
+/notifications - Notifications Inbox
+/leaderboard - Leaderboard (?period=week|month|all&metric=credits|accuracy)
+/u/:username - Public Profile
+/settings - Settings (?tab=account|limits|notifications|display)
+/how-it-works - How It Works
+/legal/terms - Terms
+/legal/responsible-play - Responsible Play
+/admin - Admin Overview
+/admin/settlements - Settlement Queue
+/admin/bets/:betId - Admin Bet Detail
+/admin/assets - Asset Catalogue
+/admin/users - Users and Credit Adjustments
+/admin/audit-log - Audit Log
+```
+
+**Navigation Patterns**
+- Next.js route groups: `(marketing)`, `(app)` and `(admin)`, each with its own layout and access guard; dynamic segments as folders, e.g. `app/(app)/bets/[betId]/page.tsx`
+- Public routes: `/`, `/signup`, `/login`, `/explore`, `/bets/:betId` (public bets only), `/join/:inviteCode`, `/markets/*`, `/leaderboard`, `/u/:username`, static pages. Everything else requires sign-in
+- Phone (under 768 px): bottom tab bar with 5 items. Tablet (768 to 1,023 px): same bar, list and detail side by side on Explore and My Bets. Desktop (1,024 px and up): left rail
+- IDs are opaque ULIDs, never sequential numbers. Invite codes are separate random 8-character codes, so knowing a bet ID never grants access to a private bet
+- Filters, sort and tabs live in the query string so views survive refresh and can be shared
+- Gated actions carry a return path: `/login?returnTo=/join/K7Q2M9XD`
+- A private bet the user may not see shows the same "Bet not found" page as a missing bet, so links cannot be probed
+- Deep linking: every bet detail page and invite link is a shareable URL; notifications deep-link to the bet
+
+## 4. Core User Flows
+
+### Flow 1: Sign Up and Onboarding
+**Entry Point:** Landing page "Start with 1,000 credits" (`/`), or any gated action
+
+**Steps:**
+1. User clicks "Sign up" → Navigates to `/signup`
+2. User enters email, username and password → Account created (mock)
+3. Redirect to `/onboarding` step 1 → User enters date of birth (must be 18+)
+4. Step 2 → User accepts the terms and the play-money notice
+5. Step 3 → 1,000 credits granted with a count-up; `SIGNUP_GRANT` ledger row written
+6. Redirect to `/home` (or the saved `returnTo`) → "Create your first bet" card shown
+
+**Success State:** Account exists, balance is 1,000 credits, user is on Home
+
+**Error Scenarios:**
+- Under 18 → "You must be 18 or older to use PriceDuel." Account not created
+- Username taken → "That username is taken. Try: closestcall_7, pricecaller, nvda_fan"
+- Weak password → Rules checklist under the field ticks as each rule passes
+- Network failure → "Couldn't create your account. Check your connection and try again." Inputs kept
+- User quits mid-onboarding → Next log-in resumes at the unfinished step; no credits until terms are accepted
+
+---
+
+### Flow 2: Get Free Credits
+**Entry Point:** Wallet → "Get credits" (`/wallet/get-credits`), or the "Claim" button on the Home balance card
+
+**Steps:**
+1. User opens `/wallet/get-credits` → Daily claim card shows "Claim 100"
+2. User clicks "Claim 100" → Balance counts up; `DAILY_CLAIM` ledger row written
+3. Button changes to a countdown → "Next claim in 23h 59m"
+4. Only if `FEATURE_CREDIT_PURCHASE=true`: user picks a pack → mock checkout sheet → `PURCHASE` ledger row
+
+**Success State:** Balance increased by 100 and the next claim time is visible
+
+**Error Scenarios:**
+- Already claimed → Button disabled: "Next claim in 5h 12m"
+- Restricted player → "Credits are paused during your cool-off. It ends 12 Dec, 9:00 PM."
+- Flag off → Packs section not rendered at all (no "coming soon" teaser)
+- Mock checkout cancelled or failed → "Purchase didn't go through. You weren't charged." No balance change
+
+---
+
+### Flow 3: Create a Bet
+**Entry Point:** Create tab (`/bets/new`), or "Bet on this" on an asset page (`/bets/new?symbol=NVDA`, skips step 1)
+
+**Steps:**
+1. Step 1 Asset → User searches or picks from recent and trending assets
+2. Step 2 Settlement → Stocks: user picks a date 2 to 365 days out; the app shows the deciding session, e.g. "Decided by Thu 31 Dec 2026 close (4:00 PM ET · 2:30 AM IST)". Crypto: date and time, default 00:00 UTC
+3. Step 3 Stake and players → Stake chip (50 / 100 / 250 / 500 / 1,000), max players (2 to 10), lock time (default 24 h before settlement)
+4. Step 4 Your pick → Price input with current price, live % distance and a mini chart
+5. Step 5 Audience → Private (invite link) or Public; picks Open or Sealed (Public defaults to Sealed); optional title up to 60 characters
+6. Review sheet → Full summary plus "Your 100 credits are held until settlement." → User clicks "Confirm"
+7. Success screen → Share sheet (link, 8-character code, QR) → Navigates to `/bets/:betId`
+
+**Success State:** Bet is Open, the stake is held in escrow (`ESCROW_HOLD`), and the bet appears in My Bets › Open (and on Explore if public)
+
+**Error Scenarios:**
+- Not enough credits → Stake chips above the balance disabled: "Need 150 more credits" with a "Get credits" link that returns to the wizard
+- Date outside 2 to 365 days → Those dates are disabled in the picker
+- Pick outside bounds → "Enter a price between $X and $Y" (computed from current price); beyond ±50% → "That's 62% above today's price. Keep it?"
+- Asset suspended mid-wizard → "NVDA is paused for new bets. Pick another asset." Returns to step 1
+- Daily bet limit reached → "You've reached your limit of 5 bets today. It resets at 12:00 AM."
+- Submit fails → "Couldn't create your bet. Try again." Retry reuses the same `Idempotency-Key`, so no duplicate bet
+- Double tap on Confirm → Button disabled after the first tap
+- Page refresh mid-wizard → Draft restored from `sessionStorage`
+
+---
+
+### Flow 4: Join a Private Bet by Invite
+**Entry Point:** Invite link (`/join/:inviteCode`) shared on WhatsApp or any channel
+
+**Steps:**
+1. User opens the link → Preview card: asset, deciding close, stake, spots left, creator, note
+2. Signed out → "Sign in to join" → `/login?returnTo=/join/:inviteCode` → returns here after auth
+3. Bet summary → Open bets show existing picks on a price line; Sealed bets show only the count
+4. User enters a pick → Bounds and minimum-gap checks run as they type
+5. User clicks "Join for 100 credits" → Confirm sheet → "Join"
+6. Navigates to `/bets/:betId` with their entry highlighted → Creator notified. If this filled the bet, it locks at once
+
+**Success State:** Entry recorded, stake in escrow, spots left reduced by one
+
+**Error Scenarios:**
+- Invalid or expired code → "This invite isn't valid anymore." with "Browse public bets"
+- Bet full, locked or cancelled → Read-only bet with the reason, e.g. "This bet is full.", plus similar public bets
+- Already joined → Redirect straight to `/bets/:betId`
+- Pick too close (Open bets) → "Pick at least $1.00 away from $200.00" with the nearest valid values as tappable chips
+- Not enough credits → "You need 100 credits to join." with "Get credits" that returns here
+- Restricted → "You can't join bets during your cool-off. It ends 12 Dec."
+- Two players race for the last spot → `BET_FULL` → "Someone just took the last spot." plus similar bets
+
+---
+
+### Flow 5: Join a Public Bet from Explore
+**Entry Point:** Explore tab (`/explore`)
+
+**Steps:**
+1. User filters by asset class, stake, locks within and spots left, and picks a sort → URL query updates
+2. User taps a card → Navigates to `/bets/:betId` (Sealed bets show the entry count only)
+3. User continues as Flow 4 steps 4 to 6. "Join" on a card opens the same join sheet without leaving Explore
+
+**Success State:** Same as Flow 4
+
+**Error Scenarios:**
+- Same as Flow 4
+- Card filled after the list loaded → "Just filled" badge on tap; list refetches when the tab regains focus
+- No results → "No open bets match these filters. Clear filters or create one."
+
+---
+
+### Flow 6: Lock and Follow
+**Entry Point:** Automatic at lock time or when the bet fills; notification "Your NVDA bet is locked"
+
+**Steps:**
+1. Bet locks → Every entrant is notified
+2. Sealed picks are revealed → Picks fade in along the price axis
+3. Bet detail shows live standings → Price line, one line per pick, "Closest now" marker, countdown to settlement
+4. Fewer than 2 entries at lock → Auto-cancelled and refunded (Flow 8)
+
+**Success State:** Status Locked; standings refresh every 5 seconds while the page is visible
+
+**Error Scenarios:**
+- Price older than 60 seconds → Standings greyed with "Price delayed · updated 2 min ago"
+- Wrong device clock → Countdowns use the server-time offset, so nothing changes for the user
+
+---
+
+### Flow 7: Settlement and Results
+**Entry Point:** Automatic at settlement time; notification "Your NVDA bet is settled. See who won."
+
+**Steps:**
+1. Settlement time passes → Status Settling: "Waiting for official close"
+2. Reference price available → Entries ranked by distance → Pot paid to the winner(s)
+3. Bet detail shows the result card → Reference price, its source and timestamp, ranked picks, winner(s), credits won
+4. Winner's wallet shows a `PAYOUT` row; every held stake leaves escrow
+5. "Report a problem" is available for 24 hours → Then the result is Final and the leaderboard updates
+
+**Success State:** Winner's balance increases by the pot; every participant can see who won and why on one screen
+
+**Error Scenarios:**
+- Price not yet published → Stays Settling: "Waiting for official close · expected by 2:45 AM IST"
+- Stock split between creation and settlement → Picks divided by the split ratio before ranking, labelled "Adjusted for 10:1 split"
+- Delisting, ticker change, merger or full-day halt → Voided: "This bet was voided because NVDA stopped trading. Your 100 credits are back."
+- Dispute upheld → Admin re-settles; the ledger adds `REVERSAL` and new `PAYOUT` rows and never edits old rows
+
+---
+
+### Flow 8: Cancel and Refund
+**Entry Point:** "Cancel bet" on bet detail (creator, while the only entrant), automatic cancel at lock, or admin void
+
+**Steps:**
+1. Creator clicks "Cancel bet" → Confirm dialog: "Cancel this bet? Your 100 credits come back."
+2. Status changes to Cancelled → `ESCROW_REFUND` ledger row written
+3. Everyone involved is notified with the reason
+
+**Success State:** Every stake is back in its owner's wallet
+
+**Error Scenarios:**
+- Someone joins at the same instant → `CONFLICT` → "Someone just joined, so this bet can't be cancelled." Page refreshes to show the new entrant
+
+---
+
+### Flow 9: Admin Resolves an Exception
+**Entry Point:** Admin console → Settlements (`/admin/settlements`)
+
+**Steps:**
+1. Queue lists bets stuck in Settling past their expected time, disputed results and corporate-action flags
+2. Admin opens `/admin/bets/:betId` → Entries, price evidence, event timeline
+3. Resolve → Admin enters price, source URL and note → Preview of winners and payouts → "Confirm"
+4. Or Void → Admin enters a reason and types the bet ID to confirm → All stakes refunded
+5. Audit row written → Participants notified
+
+**Success State:** The bet is settled or voided, and the action is in the audit log
+
+**Error Scenarios:**
+- Two admins act at once → `CONFLICT` → "Another admin resolved this bet 1 min ago."
+- Missing source or note → "Add a source URL and a note to resolve."
+- Bet already Final → Only "Re-settle after upheld dispute" is offered
+
+## 5. Detailed Page Specifications
+
+Wireframes are drawn for a 360 px phone unless marked desktop. "cr" means credits; `$xxx.xx` marks a simulated price.
+
+### Page 1: Landing Page
+**Route:** `/`
+**Purpose:** Explain the game in 10 seconds and convert visitors to sign-up
+**User Access:** Visitors; signed-in players redirect to `/home`
+
+**Layout:**
+```
++-----------------------------------------+
+| [Logo] PriceDuel     [Log in] [Sign up] |
++-----------------------------------------+
+|   Call the price. Beat your friends.    |
+|   Play money only. No cash value.       |
+|       [Start with 1,000 credits]        |
+|                                         |
+|   +--------------------------------+    |
+|   | NVDA · decided by 31 Dec close |    |
+|   | A picks $200    B picks $150   |    |
+|   | Price lands $176  ->  A wins   |    |
+|   +--------------------------------+    |
++-----------------------------------------+
+|   How it works                          |
+|   1  Pick a stock or coin and a date    |
+|   2  Everyone names a price             |
+|   3  Closest call takes the pot         |
++-----------------------------------------+
+|   Open public bets (read-only)          |
+|   [BetCard]  [BetCard]  [BetCard]       |
++-----------------------------------------+
+|   Ready to make your call?              |
+|       [Start with 1,000 credits]        |
++-----------------------------------------+
+| Play money only · Rules · Terms         |
++-----------------------------------------+
+```
+
+**Primary Actions:**
+- Click "Start with 1,000 credits" (hero or final CTA) → `/signup`
+- Click "Sign up" (nav) → `/signup`
+- Click "Log in" (nav) → `/login`
+- Click a sample bet → `/bets/:betId` (read-only)
+
+**Interaction Behavior:**
+- Animated example plays once on load: two picks appear, the price line moves to $176, A is highlighted as winner
+- Sample bets refresh every 60 seconds
+- On phones the CTA sticks to the bottom once the hero scrolls out of view
+
+**Design Notes:**
+- Statically generated; no chart library above the fold
+- Play-money notice visible without scrolling
+- No wording that implies earnings, income or investing advice
+
+---
+
+### Page 2: Sign Up / Log In Pages
+**Routes:** `/signup`, `/login`
+**Purpose:** Create an account or sign in (mocked auth)
+**User Access:** Visitors only
+
+**Sign Up Layout:**
+```
++----------------------------------------+
+| [<- Back]  [Logo]                      |
++----------------------------------------+
+|          Create your account           |
+|   +----------------------------------+ |
+|   | Email                            | |
+|   | Username                         | |
+|   | Password                  [show] | |
+|   +----------------------------------+ |
+|   [x] 8+ characters   [x] 1 number     |
+|           [Create account]             |
+|   Already have an account? Log in      |
++----------------------------------------+
+```
+
+**Log In adds:**
+- Email and Password fields only, "Forgot password?" link (mock "email sent" screen)
+- "New here? Sign up" link
+
+**Primary Actions:**
+- Sign Up: Create account → `/onboarding`
+- Log In: Authenticate → `returnTo` if present, else `/home` (admins → `/admin`)
+
+**Interaction Behavior:**
+- Validate on blur; button shows an inline spinner while submitting
+- Mock rules: any email logs in; `admin@priceduel.test` logs in as Admin; `locked@priceduel.test` returns a suspended-account error
+
+**Design Notes:**
+- Single column, max 400 px wide, one primary button
+- Correct `autocomplete` and `inputmode` on every field; errors announced to screen readers
+
+---
+
+### Page 3: Onboarding
+**Route:** `/onboarding`
+**Purpose:** Age check, terms and first credits
+**User Access:** Players with onboarding unfinished; everyone else is redirected
+
+**Layout:**
+```
++------------------------------------------+
+| Step 1 of 3                       o . .  |
++------------------------------------------+
+|   When were you born?                    |
+|   You must be 18 or older to play.       |
+|   [ DD ]  [ MM ]  [ YYYY ]               |
+|                           [Next]         |
++------------------------------------------+
+| Step 2 of 3                       . o .  |
+|   +------------------------------------+ |
+|   | Play money only. Credits have no   | |
+|   | cash value and can't be withdrawn. | |
+|   +------------------------------------+ |
+|   [ ] I accept the Terms (read full)     |
+|                           [Next]         |
++------------------------------------------+
+| Step 3 of 3                       . . o  |
+|      You've got 1,000 credits            |
+|          [Claim and start]               |
++------------------------------------------+
+```
+
+**Primary Actions:**
+- Enter date of birth → Next
+- Accept terms → Next
+- Claim credits → `/home` or `returnTo`
+
+**Interaction Behavior:**
+- Credit grant counts up from 0 to 1,000 over 800 ms
+- Back works until terms are accepted
+
+**Design Notes:**
+- Date of birth as three numeric fields, not a calendar picker (faster on phones)
+- One decision per screen
+
+---
+
+### Page 4: Home Dashboard
+**Route:** `/home`
+**Purpose:** Show what needs the player's attention now
+**User Access:** Signed-in players only
+
+**Layout:**
+```
++----------------------------------------------+
+| PriceDuel              [Bell 3] [Avatar]     |
++----------------------------------------------+
+|   +----------------------------------------+ |
+|   | Available        1,250 cr              | |
+|   | In bets            300 cr  [Claim 100] | |
+|   +----------------------------------------+ |
+|   Needs you                                  |
+|   [Result ready: NVDA - you won +200]        |
+|   [BTC bet locks in 2h 10m]                  |
++----------------------------------------------+
+|   My active bets                See all      |
+|   [BetCard] [BetCard] [BetCard]  ->          |
++----------------------------------------------+
+|   Trending                                   |
+|   NVDA  $xxx.xx  +2.1%  ~~sparkline~~        |
+|   BTC   $xxx.xx  -0.8%  ~~sparkline~~        |
++----------------------------------------------+
+|   Public bets locking soon      See all      |
+|   [BetCard]  [BetCard]                       |
++----------------------------------------------+
+| [Home] [Explore] [ (+) ] [My Bets] [Wallet]  |
++----------------------------------------------+
+```
+
+**Primary Data:**
+- Balance: available and in escrow
+- "Needs you" strip: results to view, bets locking today, invites received
+- Active bets carousel: status chip, countdown, my current rank
+- Trending assets with sparklines; public bets locking soon; my leaderboard rank
+
+**User Actions:**
+- Claim credits, open a bet, view a result, create a bet, go to Explore or Markets
+
+**Interaction Behavior:**
+- Pull to refresh; each section loads on its own with a skeleton
+- A newly settled bet shows its result card once, then moves to My Bets
+
+**Design Notes:**
+- New player sees one large "Create your first bet" card and "Browse public bets" instead of empty sections
+
+---
+
+### Page 5: Markets List
+**Route:** `/markets?class=stock&q=`
+**Purpose:** Browse assets that can be bet on
+**User Access:** All users
+
+**Layout:**
+```
++---------------------------------------------+
+| Markets                Simulated prices     |
++---------------------------------------------+
+|   [ Stocks | Crypto ]                       |
+|   [Search assets...                  ]      |
++---------------------------------------------+
+|   NVDA  NVIDIA Corp   $xxx.xx   +2.1%       |
+|         ~~~~ sparkline ~~~~  12 open bets   |
+|   AAPL  Apple Inc     $xxx.xx   -0.4%       |
+|         ~~~~ sparkline ~~~~   5 open bets   |
+|   ...                                       |
++---------------------------------------------+
+| [Home] [Explore] [ (+) ] [My Bets] [Wallet] |
++---------------------------------------------+
+```
+
+**User Actions:**
+- Switch class, search, open an asset, "Bet on this" (long-press or row menu)
+
+**Interaction Behavior:**
+- Prices refresh every 15 seconds while visible and flash up or down on change
+- Search runs 250 ms after typing stops
+- List is virtualised past 100 rows
+
+**Design Notes:**
+- Up and down shown with sign and arrow, never colour alone
+
+---
+
+### Page 6: Asset Detail
+**Route:** `/markets/:symbol`
+**Purpose:** Give context for a prediction
+**User Access:** All users
+
+**Layout:**
+```
++-------------------------------------------+
+| [<- Back]  NVDA                           |
++-------------------------------------------+
+|   NVIDIA Corp                $xxx.xx      |
+|   +2.1% today   Closed · opens 9:30 AM ET |
+|   +---------------------+                 |
+|   | [ price chart ]     |                 |
+|   | [1D] [1W] [1M] [1Y] |                 |
+|   +---------------------+                 |
+|   52-week range  $xxx.xx - $xxx.xx        |
++-------------------------------------------+
+|   Open bets on NVDA            See all    |
+|   [BetCard]  [BetCard]                    |
++-------------------------------------------+
+|   Not investment advice. Simulated data.  |
+|            [Bet on NVDA]                  |
++-------------------------------------------+
+```
+
+**User Actions:**
+- Change range, scrub the chart, open a bet, "Bet on NVDA" → `/bets/new?symbol=NVDA`
+
+**Interaction Behavior:**
+- Scrubbing shows price and date
+- Quote refreshes every 5 seconds while visible; pauses for a stock while its market is closed
+
+**Design Notes:**
+- Chart library loads only on this page
+- "Bet on NVDA" sticks to the bottom on phones; no buy/sell wording anywhere
+
+---
+
+### Page 7: Create Bet Wizard
+**Route:** `/bets/new?symbol=NVDA`
+**Purpose:** Create a bet in under 2 minutes
+**User Access:** Signed-in players, not Restricted
+
+**Layout (step 4 shown):**
+```
++------------------------------------------+
+| [X Close]   New bet          Step 4 of 5 |
+| [======================--------]         |
+|   +-----------------------------------+  |
+|   | NVDA · 31 Dec 2026 close · 100 cr |  |
+|   +-----------------------------------+  |
++------------------------------------------+
+|   Your pick                              |
+|   Current price  $xxx.xx (simulated)     |
+|   +----------------------------------+   |
+|   | $ [ 200.00            ]  [-] [+] |   |
+|   +----------------------------------+   |
+|   +11.5% vs today                        |
+|   Max pot: 1,000 cr if 10 players join   |
+|   +------------------------------------+ |
+|   | [ mini chart with your pick line ] | |
+|   +------------------------------------+ |
++------------------------------------------+
+|   [Back]                        [Next]   |
++------------------------------------------+
+```
+
+**Primary Data:**
+- Step 1 Asset: search, recent, trending
+- Step 2 Settlement: date picker; deciding-session banner ("Decided by Thu 31 Dec 2026 close")
+- Step 3 Stake and players: stake chips, max players stepper, lock time
+- Step 4 Your pick: price input, % distance, max pot
+- Step 5 Audience: Private / Public, Open / Sealed picks, optional title
+- Review sheet: full summary and "Your 100 credits are held until settlement."
+
+**User Actions:**
+- Next, Back, edit any step from the review, Confirm, share after success
+
+**Interaction Behavior:**
+- `?symbol=` skips step 1
+- Deciding session recomputed from the market calendar whenever the date changes
+- Confirm disabled until every step is valid; disabled again after the first tap
+- Draft saved to `sessionStorage` on every change
+
+**Design Notes:**
+- Decimal keypad (`inputmode="decimal"`) for the pick; stakes are chips, never free text
+- Summary pill at the top shows choices so far; each step fits one phone screen
+
+---
+
+### Page 8: Bet Detail
+**Route:** `/bets/:betId`
+**Purpose:** Single source of truth for a bet in every state
+**User Access:** Per the permission matrix
+
+**Layout (Locked state shown):**
+```
++---------------------------------------------+
+| [<- Back]  NVDA · 31 Dec close    [Share]   |
++---------------------------------------------+
+|   [LOCKED]   Settles in 1d 04h 12m          |
+|   Pot 400 cr · 4 players · Open picks       |
++---------------------------------------------+
+|   +---------------------------------------+ |
+|   | Price now $xxx.xx (simulated)         | |
+|   | $210 ---------------- Priya           | |
+|   | $200 ---------------- You  <- closest | |
+|   | ~~~~~~~~ price line ~~~~~~~~          | |
+|   | $165 ---------------- Ali             | |
+|   | $150 ---------------- Sam             | |
+|   +---------------------------------------+ |
++---------------------------------------------+
+|   Standings                                 |
+|   1  You     $200    off by $x.xx           |
+|   2  Priya   $210    off by $x.xx           |
+|   3  Ali     $165    off by $x.xx           |
+|   4  Sam     $150    off by $x.xx           |
++---------------------------------------------+
+|   [Rules] Decided by official close.        |
+|           Ties split the pot.               |
++---------------------------------------------+
+```
+
+**Primary Data by state:**
+- Open: entries (Open picks on a price line; Sealed shows "4 of 10 joined" and avatars); "Join" button or "You're in" card; "Share" for the creator
+- Locked: live standings chart and ranked list (shown above)
+- Settling: "Waiting for official close" with expected time
+- Settled: result card (reference price, source, timestamp), ranked picks, winner(s), credits won, "Report a problem" for 24 h
+- Cancelled / Voided: reason and refund confirmation
+
+**User Actions:**
+- Join, share, cancel (creator while alone), report, open a profile, open the asset
+
+**Interaction Behavior:**
+- Status polls every 10 seconds; the status chip cross-fades on change
+- My entry pinned to the top of the list
+- Sealed picks fade in along the price axis at lock (80 ms apart)
+
+**Design Notes:**
+- One route, one component per state: `BetOpen`, `BetLocked`, `BetSettling`, `BetSettled`, `BetClosed`
+- Every chart has a text twin (the ranked list)
+
+---
+
+### Page 9: Invite Landing
+**Route:** `/join/:inviteCode`
+**Purpose:** Turn a shared link into a joined entry
+**User Access:** All users (joining requires sign-in)
+
+**Layout:**
+```
++-------------------------------------------+
+| [Logo] PriceDuel                          |
++-------------------------------------------+
+|   Sam invited you to a price duel         |
+|   +-------------------------------------+ |
+|   | NVDA · decided by 31 Dec 2026 close | |
+|   | Stake 100 cr · 2 of 4 joined        | |
+|   | Picks so far: $150, $200            | |
+|   | "Bet you can't beat $200"           | |
+|   +-------------------------------------+ |
++-------------------------------------------+
+|   Your pick                               |
+|   +-----------------------------+         |
+|   | $ [                       ] |         |
+|   +-----------------------------+         |
+|       [Join for 100 credits]              |
+|   Play money only. No cash value.         |
++-------------------------------------------+
+```
+
+**Primary Actions:**
+- Signed out: "Sign in to join" → `/login?returnTo=/join/:inviteCode`
+- Signed in: enter pick → "Join for 100 credits" → confirm sheet → `/bets/:betId`
+
+**Interaction Behavior:**
+- Invalid, expired, full or locked → form replaced by the reason and a way forward
+- Sealed bets never show picks in the preview
+
+**Design Notes:**
+- Link-preview meta tags (title, description, static image) so chat apps show a card
+
+---
+
+### Page 10: Explore (Public Bets)
+**Route:** `/explore?class=&stake=&locks=&spots=&sort=locks-soon`
+**Purpose:** Find public bets to join
+**User Access:** All users (read-only for Visitors)
+
+**Layout:**
+```
++---------------------------------------------+
+| Explore                  [Bell] [Avatar]    |
++---------------------------------------------+
+|   [All|Stocks|Crypto] [Stake v] [Locks v]   |
+|   Sort: [Locks soon v]       24 open bets   |
++---------------------------------------------+
+|   +------------------------------------+    |
+|   | NVDA · 31 Dec close        Sealed  |    |
+|   | 100 cr · 3 of 10 · locks in 6h     |    |
+|   |                             [Join] |    |
+|   +------------------------------------+    |
+|                                             |
+|   +------------------------------------+    |
+|   | BTC · 15 Jan 00:00 UTC     Open    |    |
+|   | 250 cr · 1 of 4 · locks in 2d      |    |
+|   |                             [Join] |    |
+|   +------------------------------------+    |
+|       ... loads more as you scroll ...      |
++---------------------------------------------+
+| [Home] [Explore] [ (+) ] [My Bets] [Wallet] |
++---------------------------------------------+
+```
+
+**User Actions:**
+- Filter, sort, open a bet, "Join" (opens the join sheet in place)
+
+**Interaction Behavior:**
+- Cursor pagination, 20 per page; next page loads 400 px before the end; "Load more" button fallback
+- Filters update the URL with `router.replace()`
+- Refetch when the tab regains focus
+
+**Design Notes:**
+- Fixed card height so nothing shifts while loading
+- Empty state: "No open bets match these filters. Clear filters or create one."
+
+---
+
+### Page 11: My Bets
+**Route:** `/my-bets?tab=open`
+**Purpose:** Track every bet the player is in
+**User Access:** Signed-in players only
+
+**Layout:**
+```
++--------------------------------------------------+
+| My bets                                          |
++--------------------------------------------------+
+|   [Open 3] [Locked 2] [Settled 14] [Cancelled 1] |
++--------------------------------------------------+
+|   +---------------------------------+            |
+|   | NVDA · 31 Dec close      LOCKED |            |
+|   | Your pick $200 · rank 1 of 4    |            |
+|   | Settles in 1d 04h               |            |
+|   +---------------------------------+            |
+|                                                  |
+|   +-------------------------------------+        |
+|   | BTC · 15 Jan 00:00 UTC   SETTLED    |        |
+|   | Your pick $xx,xxx · You won +300 cr |        |
+|   +-------------------------------------+        |
++--------------------------------------------------+
+| [Home] [Explore] [ (+) ] [My Bets] [Wallet]      |
++--------------------------------------------------+
+```
+
+**User Actions:**
+- Switch tab, open a bet, share, filter by asset
+
+**Interaction Behavior:**
+- Counts on tabs; default tab is the one with the nearest deadline
+- Locked tab includes Settling bets with a "Settling" chip
+
+**Design Notes:**
+- Results in credits, never money; win or loss shown by icon and text, not colour alone
+
+---
+
+### Page 12: Wallet
+**Route:** `/wallet`
+**Purpose:** Show where every credit is
+**User Access:** Signed-in players only
+
+**Layout:**
+```
++---------------------------------------------+
+| Wallet                                      |
++---------------------------------------------+
+|   +-----------------------------+           |
+|   | Available          1,250 cr |           |
+|   | In bets              300 cr |           |
+|   | Total              1,550 cr |           |
+|   | [Claim 100 - ready]         |           |
+|   +-----------------------------+           |
+|   Play money only. No cash value.           |
++---------------------------------------------+
+|   History                 [All types v]     |
+|   Today                                     |
+|   +200  Payout       NVDA bet   1,250       |
+|   -100  Stake held   BTC bet    1,050       |
+|   Yesterday                                 |
+|   +100  Daily claim             1,150       |
++---------------------------------------------+
+| [Home] [Explore] [ (+) ] [My Bets] [Wallet] |
++---------------------------------------------+
+```
+
+**User Actions:**
+- Claim, filter history by type, open a linked bet
+
+**Interaction Behavior:**
+- Infinite scroll; new rows slide in at the top
+
+**Design Notes:**
+- Ledger is append-only: a reversal is its own row
+- Credits are whole numbers with locale separators
+
+---
+
+### Page 13: Get Credits
+**Route:** `/wallet/get-credits`
+**Purpose:** Claim free credits; buy only if the purchase flag is on
+**User Access:** Signed-in players, not Restricted
+
+**Layout:**
+```
++-----------------------------------------+
+| [<- Back]  Get credits                  |
++-----------------------------------------+
+|   +---------------------------------+   |
+|   | Daily credits                   |   |
+|   | 100 free credits every 24 hours |   |
+|   | [Claim 100]                     |   |
+|   +---------------------------------+   |
++-----------------------------------------+
+|   Only if FEATURE_CREDIT_PURCHASE=true: |
+|   Credit packs · no cash value          |
+|   [500 cr]  [1,200 cr]  [3,000 cr]      |
++-----------------------------------------+
+```
+
+**Primary Actions:**
+- Click "Claim 100" → balance updates, button becomes "Next claim in 23h 59m"
+- Flag on only: pick a pack → mock checkout sheet
+
+**Design Notes:**
+- No upsell pop-ups, no "limited time" urgency
+- With the flag off, the packs section is not rendered at all
+
+---
+
+### Page 14: Notifications
+**Route:** `/notifications`
+**Purpose:** One inbox for bet events
+**User Access:** Signed-in players only
+
+**Layout:**
+```
++------------------------------------------+
+| Notifications            [Mark all read] |
++------------------------------------------+
+|   Today                                  |
+|   * Sam joined your NVDA bet          2m |
+|   * Your BTC bet is settled           1h |
+|   Earlier                                |
+|     Daily credits are ready           1d |
+|     Your ETH bet was cancelled        3d |
++------------------------------------------+
+```
+
+**Primary Data:**
+- Types: someone joined your bet, bet locked, result ready, bet cancelled or voided, invite received, dispute update, daily credits ready
+
+**User Actions:**
+- Open (deep link to the bet), mark read, mark all read
+
+**Interaction Behavior:**
+- Mark-read updates instantly and rolls back on error
+- Bell count refreshes every 30 seconds
+
+---
+
+### Page 15: Leaderboard
+**Route:** `/leaderboard?period=week&metric=credits`
+**Purpose:** The social reward that replaces cash payouts
+**User Access:** All users
+
+**Layout:**
+```
++----------------------------------------+
+| Leaderboard                            |
++----------------------------------------+
+|   [Week | Month | All time]            |
+|   [Net credits | Accuracy]             |
++----------------------------------------+
+|    1  closestcall          +4,200 cr   |
+|    2  nvda_fan             +3,150 cr   |
+|    3  pricecaller          +2,900 cr   |
+|   ...                                  |
++----------------------------------------+
+|   +----------------------------------+ |
+|   | 27  You                  +650 cr | |
+|   +----------------------------------+ |
++----------------------------------------+
+```
+
+**User Actions:**
+- Switch period or metric, open a profile
+
+**Interaction Behavior:**
+- Top 100, virtualised; my row pinned at the bottom
+
+**Design Notes:**
+- Accuracy = median % error, minimum 5 settled bets; offered because net credits rewards volume more than skill
+
+---
+
+### Page 16: Public Profile
+**Route:** `/u/:username`
+**Purpose:** Show a player's track record
+**User Access:** All users
+
+**Layout:**
+```
++-------------------------------------------------+
+| [<- Back]                                       |
++-------------------------------------------------+
+|   [Avatar]  closestcall                         |
+|   Joined Dec 2026                               |
+|   +-------------------------------------------+ |
+|   | 42 settled · 38% wins · 3.1% median error | |
+|   +-------------------------------------------+ |
++-------------------------------------------------+
+|   Recent public bets                            |
+|   NVDA 31 Dec   pick $200     Won +300          |
+|   BTC 15 Jan    pick $xx,xxx  Lost              |
+|                          [Report player]        |
++-------------------------------------------------+
+```
+
+**User Actions:**
+- Open a bet, report the player
+
+**Design Notes:**
+- Private bets never appear on a profile
+
+---
+
+### Page 17: Settings
+**Route:** `/settings?tab=limits`
+**Purpose:** Account control and responsible-play limits
+**User Access:** Signed-in players only
+
+**Layout (Play limits tab):**
+```
++-----------------------------------------------------+
+| Settings                                            |
++-----------------------------------------------------+
+|   [Account | Play limits | Notifications | Display] |
++-----------------------------------------------------+
+|   Play limits                                       |
+|   +--------------------------------------+          |
+|   | Max bets per day          [ 5   v]   |          |
+|   | Max stake per bet         [ 250 v]   |          |
+|   | Cool-off      [24 hours]  [7 days]   |          |
+|   | Self-exclude  [6 months] [12 months] |          |
+|   +--------------------------------------+          |
+|   Lower limits apply now; higher ones after 24 h    |
+|                                  [Save]             |
++-----------------------------------------------------+
+```
+
+**Primary Data:**
+- Account: username, email, password, delete account
+- Notifications: on/off per notification type
+- Display: theme (system, light, dark), time zone
+
+**Interaction Behavior:**
+- Self-exclusion requires typing "EXCLUDE" to confirm
+- Delete account warns that open entries will still settle
+
+---
+
+### Page 18: Admin Overview and Settlement Queue
+**Routes:** `/admin`, `/admin/settlements`
+**Purpose:** Show what needs action today
+**User Access:** Admins only
+
+**Layout (desktop):**
+```
++---------------------------------------------------------------------------+
+| [ADMIN] PriceDuel Console                                     [Avatar]    |
++---------------------------------------------------------------------------+
+| Overview     | [Settling today 12] [Stuck 2] [Disputes 1] [Voids 0]       |
+| Settlements  |                                                            |
+| Bets         |  Bet        Asset  Deciding close  Status    Age  Reason   |
+| Assets       |  01JF8Q...  NVDA   31 Dec 2026     Settling  3h   No price |
+| Users        |  01JF9A...  BTC    15 Jan 00:00    Disputed  6h   Report   |
+| Audit log    |                                       [Open] [Retry price] |
++---------------------------------------------------------------------------+
+```
+
+**Primary Actions:**
+- Open a bet → `/admin/bets/:betId`
+- "Retry price" (mock refetch)
+
+**Interaction Behavior:**
+- Sortable, filterable table; auto-refresh every 30 seconds
+
+**Design Notes:**
+- Desktop-first (1,024 px and up), dense layout, keyboard shortcuts, persistent "Admin" badge
+
+---
+
+### Page 19: Admin Bet Detail
+**Route:** `/admin/bets/:betId`
+**Purpose:** Audit and fix one bet
+**User Access:** Admins only
+
+**Layout (desktop):**
+```
++-------------------------------------------------------------------------+
+| [<- Queue]   Bet 01JF8Q...  NVDA · Settling                     [ADMIN] |
++-------------------------------------------------------------------------+
+| Entries (Sealed picks visible - this view is logged)                    |
+|   closestcall   $200.00   joined 03 Dec 21:04                           |
+|   nvda_fan      $210.00   joined 03 Dec 22:15                           |
++-------------------------------------------------------------------------+
+|   +------------------------------------------------------------+        |
+|   | Price evidence                | Timeline                   |        |
+|   | Expected: 31 Dec 2026 close   | created, 4 joins, locked,  |        |
+|   | Source URL: [            ]    | settling since 2:30 AM IST |        |
+|   +------------------------------------------------------------+        |
++-------------------------------------------------------------------------+
+| [Resolve with price]   [Void and refund]   [Re-settle after dispute]    |
++-------------------------------------------------------------------------+
+```
+
+**Primary Actions:**
+- Resolve: price, source URL, note → preview winners and payouts → Confirm
+- Void: reason → type the bet ID → Confirm
+- Re-settle: only after an upheld dispute
+
+**Design Notes:**
+- Every action writes an audit row before the UI shows success
+
+---
+
+### Page 20: Admin Assets
+**Route:** `/admin/assets`
+**Purpose:** Control what can be bet on
+**User Access:** Admins only
+
+**Layout (desktop):**
+```
++----------------------------------------------------------------------+
+| Assets                                                  [Search]     |
++----------------------------------------------------------------------+
+| Symbol  Name          Class   Status      Open bets                  |
+| NVDA    NVIDIA Corp   Stock   Active      12        [Suspend]        |
+| XYZ     Example Co    Stock   Suspended    0        [Activate]       |
++----------------------------------------------------------------------+
+| Corporate action:  [Split v]  Ratio [10:1]  Effective [date]  [Save] |
++----------------------------------------------------------------------+
+```
+
+**Primary Actions:**
+- Suspend or reactivate an asset (warns how many open bets are affected)
+- Record a split, which drives automatic pick adjustment at settlement
+
+**Design Notes:**
+- Suspended assets stay visible on existing bets but leave the create picker
+
+---
+
+### Page 21: Admin Users and Audit Log
+**Routes:** `/admin/users`, `/admin/audit-log`
+**Purpose:** Support players and keep a record of every admin action
+**User Access:** Admins only
+
+**Layout (desktop):**
+```
++------------------------------------------------------------------------------+
+| Users    [Search username or email]                                          |
++------------------------------------------------------------------------------+
+| closestcall   Active   1,250 cr   [Ledger] [Restrict] [Adjust credits]       |
++------------------------------------------------------------------------------+
+| Adjust credits: [ +/- amount ]  Reason [ required ]  -> preview -> [Confirm] |
++------------------------------------------------------------------------------+
+| Audit log    [Admin v] [Action v] [Date v]                 [Export CSV]      |
+| 2026-12-08 21:04   admin_1   VOID     bet 01JF8Q...   "Delisted"             |
+| 2026-12-08 19:30   admin_2   ADJUST   user closestcall +100 "Support"        |
++------------------------------------------------------------------------------+
+```
+
+**Primary Actions:**
+- Search, restrict or suspend, adjust credits (reason required), filter the log, export CSV in the browser
+
+**Design Notes:**
+- No admin action edits or deletes a ledger row; corrections are new rows
+
+---
+
+### Page 22: System Pages
+**Routes:** `/how-it-works`, `/legal/terms`, `/legal/responsible-play`, `not-found`, `error`, offline banner
+**Purpose:** Explain rules and limits; fail gracefully
+**User Access:** All users
+
+**Layout (not found):**
+```
++-----------------------------------------+
+| [Logo] PriceDuel                        |
++-----------------------------------------+
+|         Bet not found or private        |
+|   It may have been removed, or you need |
+|   an invite link to see it.             |
+|           [Browse public bets]          |
++-----------------------------------------+
+```
+
+**Primary Actions:**
+- Error page: "Retry" and "Go home"
+- Offline banner: "You're offline. Showing saved data; actions are paused."
+
+**Design Notes:**
+- Error boundaries per route segment, so one failed panel does not blank the page
+- Responsible Play page lists the limits from Page 17 and how to use them
+
+## 6. Mock Data Strategy
+
+**Mock API Approach:**
+- Screens call typed functions in `src/features/*/api.ts`, which `fetch('/api/v1/...')` through `src/lib/http`
+- Mock Service Worker intercepts those requests in the browser and answers from an in-memory mock database seeded from the files below and saved to `localStorage`
+- The same MSW handlers run in Vitest and Playwright
+- No screen or component imports a mock file directly (enforced with an ESLint `no-restricted-imports` rule)
+- Mocking runs only when `NEXT_PUBLIC_API_MOCKING=enabled`
+
+**Folder Structure:**
+```
+src/
+  app/                  Next.js routes: (marketing), (app), (admin)
+  features/             bets, wallet, markets, auth, notifications, leaderboard, admin
+    bets/
+      components/       BetCard, BetLocked, PredictionInput ...
+      hooks/            useBet, useJoinBet (TanStack Query)
+      api.ts            typed calls: getBet(), joinBet() ...
+  contracts/            Zod schemas + TypeScript types for every request and response
+  domain/               pure TypeScript: settlement, rules, permissions, calendars
+  lib/http/             fetch wrapper, ApiError, Idempotency-Key, server-time offset
+  config/               rules.ts, flags.ts
+  mocks/
+    fixtures/           seed JSON files
+    generators/         seeded prices, users, bets
+    db/                 in-memory store + localStorage persistence
+    handlers/           one MSW handler file per resource
+    scenarios/          new-user, heavy-user, settlement-day, empty, chaos
+    clock.ts            simulated clock
+    browser.ts          MSW setup for the app
+    node.ts             MSW setup for tests
+```
+
+**Mock Data Files:**
+
+1. **mock-users.json** - 50 players + 2 admins (includes a brand-new player and one Restricted player per reason)
+   ```typescript
+   { id: "01JF8Q2X7M3N4P5R6S7T8V9W0Y", username: "closestcall", email: "closestcall@priceduel.test",
+     role: "player", onboarding: "done", createdAt: "2026-11-02T10:15:00Z",
+     limits: { betsPerDay: 5, maxStake: 500 }, restriction: null }
+   ```
+
+2. **mock-assets.json** - 30 assets: 20 US stocks + 10 crypto (one suspended, one with a recorded 10:1 split)
+   ```typescript
+   { symbol: "NVDA", name: "NVIDIA Corp", class: "stock", quoteCurrency: "USD", priceDecimals: 2,
+     calendarId: "XNYS", status: "active", corporateActions: [] }
+   ```
+
+3. **mock-calendars.json** - NYSE holidays and early closes for 2026–2027 ([source](https://www.nyse.com/markets/hours-calendars)) + a 24x7 calendar for crypto
+   ```typescript
+   { id: "XNYS", timezone: "America/New_York", open: "09:30", close: "16:00",
+     holidays: ["2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
+                "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25", "2027-01-01", "2027-01-18",
+                "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18", "2027-07-05", "2027-09-06",
+                "2027-11-25", "2027-12-24"],
+     earlyCloses: [{ date: "2026-11-27", close: "13:00" }, { date: "2026-12-24", close: "13:00" },
+                   { date: "2027-11-26", close: "13:00" }] }
+   ```
+
+4. **price-generator.ts** - seeded random walk per asset: 2 years of daily closes + last 2 days in 5-minute bars (about 1,000 points per asset); fixed seed; includes one gap day and one 10% one-day move. Simulated values only, never copied from real markets
+   ```typescript
+   { symbol: "NVDA", t: "2026-12-08T21:00:00Z", priceMicros: 123_450_000 } // $123.45, simulated
+   ```
+
+5. **mock-bets.json** - 120 bets across every status, both audiences and both visibilities (includes an exact tie, split-adjusted picks, a voided bet, one stuck in Settling, a full bet, a bet with one spot left)
+   ```typescript
+   { id: "01JF9A...", creatorId: "01JF8Q...", symbol: "NVDA", title: "NVDA year-end call",
+     audience: "private", predictionVisibility: "open", inviteCode: "K7Q2M9XD",
+     stake: 100, minEntries: 2, maxEntries: 4,
+     createdAt: "2026-12-03T15:30:00Z", lockAt: "2026-12-30T21:00:00Z", settleAt: "2026-12-31T21:00:00Z",
+     referenceRule: "last_close_on_or_before", referenceSessionDate: "2026-12-31",
+     status: "open", settlement: null, version: 3 }
+   ```
+
+6. **mock-entries.json** - about 450 entries
+   ```typescript
+   { id: "01JFA1...", betId: "01JF9A...", userId: "01JF8Q...", predictionMicros: 200_000_000,
+     adjustedMicros: null, joinedAt: "2026-12-03T15:30:00Z" }
+   ```
+
+7. **mock-ledger.json** - about 2,000 rows consistent with the bets; invariant: each user's rows sum to their available balance
+   ```typescript
+   { id: "01JFB2...", userId: "01JF8Q...", type: "ESCROW_HOLD", amount: -100, balanceAfter: 1150,
+     betId: "01JF9A...", idempotencyKey: "c0f1...", createdAt: "2026-12-03T15:30:00Z" }
+   ```
+
+8. **mock-notifications.json** - 0 to 30 per user (one user with 100+ unread)
+9. **mock-credit-packs.json** - 3 packs, read only when `FEATURE_CREDIT_PURCHASE=true`
+10. **config/rules.ts** and **config/flags.ts** - the values from Section 1; `FEATURE_CREDIT_PURCHASE = false`
+
+**Entity Types:**
+```typescript
+type ID = string;      // ULID
+type Credits = number; // integer
+type Micros = number;  // price x 1,000,000, integer (no floating-point maths on money or prices)
+
+type BetStatus = 'open' | 'locked' | 'settling' | 'settled' | 'cancelled' | 'voided';
+type LedgerType = 'SIGNUP_GRANT' | 'DAILY_CLAIM' | 'PURCHASE' | 'ESCROW_HOLD' | 'PAYOUT'
+                | 'ESCROW_REFUND' | 'REVERSAL' | 'ADMIN_ADJUST';
+
+interface Settlement {
+  referenceMicros: Micros; source: string; observedAt: string;
+  ranked: { entryId: ID; distanceMicros: Micros }[];
+  payouts: { entryId: ID; credits: Credits }[];
+  settledAt: string; finalAt: string; resolvedBy: 'system' | ID;
+}
+
+interface ApiError { code: ErrorCode; message: string; details?: unknown; retryable: boolean; requestId: string }
+```
+
+**Mock Service Functions:**
+```typescript
+// auth
+signUp(input: SignUpInput): Promise<Session>                                   // POST  /api/v1/auth/signup
+logIn(email: string, password: string): Promise<Session>                       // POST  /api/v1/auth/login
+logOut(): Promise<void>                                                        // POST  /api/v1/auth/logout
+getSession(): Promise<Session | null>                                          // GET   /api/v1/auth/session
+completeOnboarding(dob: string, acceptedTerms: true): Promise<User>            // POST  /api/v1/me/onboarding
+
+// users and settings
+getProfile(username: string): Promise<PublicProfile>                           // GET   /api/v1/users/{username}
+updateSettings(patch: SettingsPatch): Promise<Settings>                        // PATCH /api/v1/me/settings
+setLimits(limits: Limits): Promise<Limits>                                     // PUT   /api/v1/me/limits (increases apply after 24 h)
+startCoolOff(duration: '24h' | '7d'): Promise<Restriction>                     // POST  /api/v1/me/cool-off
+selfExclude(months: 6 | 12): Promise<Restriction>                              // POST  /api/v1/me/self-exclusion
+
+// markets
+listAssets(q?: { class?: AssetClass; search?: string }): Promise<Asset[]>      // GET   /api/v1/assets
+getAsset(symbol: string): Promise<Asset>                                       // GET   /api/v1/assets/{symbol}
+getPriceSeries(symbol: string, range: Range): Promise<PricePoint[]>            // GET   /api/v1/assets/{symbol}/prices?range=
+getQuotes(symbols: string[]): Promise<Quote[]>                                 // GET   /api/v1/quotes?symbols=
+getDecidingSession(symbol: string, date: string): Promise<DecidingSession>     // GET   /api/v1/assets/{symbol}/sessions?date=
+
+// bets
+listPublicBets(filters: BetFilters, cursor?: string): Promise<Page<BetSummary>> // GET  /api/v1/bets?audience=public
+getBet(betId: string): Promise<BetDetail>                                      // GET   /api/v1/bets/{id} (Sealed picks stripped before lock)
+getBetByInvite(code: string): Promise<BetDetail>                               // GET   /api/v1/invites/{code}
+listMyBets(tab: MyBetsTab, cursor?: string): Promise<Page<BetSummary>>         // GET   /api/v1/me/bets?status=
+createBet(input: CreateBetInput, idempotencyKey: string): Promise<BetDetail>   // POST  /api/v1/bets
+joinBet(betId: string, predictionMicros: Micros, idempotencyKey: string): Promise<BetDetail> // POST /api/v1/bets/{id}/entries
+cancelBet(betId: string, version: number): Promise<BetDetail>                  // POST  /api/v1/bets/{id}/cancel
+reportBet(betId: string, reason: string): Promise<void>                        // POST  /api/v1/bets/{id}/reports
+disputeResult(betId: string, reason: string): Promise<void>                    // POST  /api/v1/bets/{id}/disputes (24 h window)
+
+// wallet
+getWallet(): Promise<Wallet>                                                   // GET   /api/v1/me/wallet
+listLedger(cursor?: string, type?: LedgerType): Promise<Page<LedgerTx>>        // GET   /api/v1/me/ledger
+claimDaily(idempotencyKey: string): Promise<Wallet>                            // POST  /api/v1/me/wallet/claims
+listCreditPacks(): Promise<CreditPack[]>                                       // GET   /api/v1/credit-packs (404 while flag off)
+purchasePack(packId: string, idempotencyKey: string): Promise<Wallet>          // POST  /api/v1/me/wallet/purchases (404 while flag off)
+
+// notifications and leaderboard
+listNotifications(cursor?: string): Promise<Page<Notification>>                // GET   /api/v1/me/notifications
+markRead(ids: string[] | 'all'): Promise<void>                                 // POST  /api/v1/me/notifications/read
+getUnreadCount(): Promise<number>                                              // GET   /api/v1/me/notifications/unread-count
+getLeaderboard(period: Period, metric: Metric, cursor?: string): Promise<Page<LeaderRow>> // GET /api/v1/leaderboard
+
+// admin
+listSettlementQueue(): Promise<QueueItem[]>                                    // GET   /api/v1/admin/settlements
+resolveBet(betId: string, input: ResolveInput): Promise<BetDetail>             // POST  /api/v1/admin/bets/{id}/resolve
+voidBet(betId: string, reason: string): Promise<BetDetail>                     // POST  /api/v1/admin/bets/{id}/void
+resettleBet(betId: string, input: ResolveInput): Promise<BetDetail>            // POST  /api/v1/admin/bets/{id}/resettle
+setAssetStatus(symbol: string, status: AssetStatus): Promise<Asset>            // PATCH /api/v1/admin/assets/{symbol}
+addCorporateAction(symbol: string, action: CorporateAction): Promise<Asset>    // POST  /api/v1/admin/assets/{symbol}/corporate-actions
+restrictUser(userId: string, input: RestrictionInput): Promise<User>           // POST  /api/v1/admin/users/{id}/restrictions
+adjustCredits(userId: string, amount: Credits, reason: string): Promise<LedgerTx> // POST /api/v1/admin/users/{id}/adjustments
+listAuditLog(filters: AuditFilters, cursor?: string): Promise<Page<AuditRow>>  // GET   /api/v1/admin/audit-log
+
+// system
+getServerTime(): Promise<string>                                               // GET   /api/v1/time (+ x-server-time header on every response)
+```
+
+**Pure Domain Functions (src/domain, no React; the backend reuses them later):**
+```typescript
+computeSettlement(bet: Bet, entries: Entry[], referenceMicros: Micros): Settlement
+validatePrediction(input: { pickMicros: Micros; currentMicros: Micros;
+                            existingPicks: Micros[]; visibility: 'open' | 'sealed' }): ValidationResult
+decidingSession(calendar: Calendar, settlementDate: string): { sessionDate: string; closesAtUtc: string }
+adjustForSplits(pickMicros: Micros, actions: CorporateAction[], since: string): Micros
+nextStatus(status: BetStatus, event: BetEvent): BetStatus
+can(user: User | null, action: Action, resource?: Bet): boolean
+```
+
+**Mock Behaviours (Dev Panel):**
+- Simulated clock: all time logic reads `clock.now()`; buttons for +1 hour, +1 day, "Jump to lock", "Jump to settlement", so a 31 Dec bet can be demoed today
+- Simulated jobs: a tick every 5 seconds, and on every clock jump, locks, cancels, settles and notifies bets that are due
+- Latency: seeded 150 to 600 ms per request; "Slow 3G" toggle adds 2 to 4 s
+- Forced errors: `?mockError=joinBet:BET_FULL`, or the `chaos` scenario (2% random server errors)
+- Idempotency: a repeated `Idempotency-Key` replays the first response
+- Conflicts: a write with a stale bet `version` returns 409 `CONFLICT`
+- Persistence: mock database saved to `localStorage` with a schema version; "Reset demo data" restores the seed
+- Role switch: switch between scenario users, including Admin and each Restricted reason
+
+## 7. Interaction Patterns and Micro-interactions
+
+**Modal vs. New Page:**
+- Create bet: dedicated page (5-step wizard), not a modal
+- Review before create or join: bottom sheet on phones, dialog on desktop
+- Destructive actions (cancel bet, void, self-exclude): confirm dialog; void and self-exclude need typed confirmation
+- Auth and onboarding: dedicated pages
+
+**Notifications/Toasts:**
+- Position: bottom-centre above the tab bar (phone), bottom-right (desktop)
+- Success: auto-dismiss after 4 seconds
+- Error: stays until dismissed; includes "Retry" when `retryable` is true
+- Stack limit: 3; read out politely to screen readers
+
+**Loading Indicators:**
+- Skeleton screens: lists, bet cards, charts; shown only if loading passes 200 ms
+- Inline spinners: inside the button that was pressed; no full-screen blockers
+- Timeout: after 10 seconds show "Still working..." with Cancel
+
+**Confirmed vs. Optimistic Writes:**
+- Anything that moves credits (create, join, claim, cancel, admin resolve) waits for the server; the UI changes only on success and keeps every input on failure
+- Low-risk actions (mark read, settings toggles, filters) update instantly and roll back with a toast on error
+
+**Undo Actions:**
+- "Mark all read": toast with "Undo" (4-second window)
+- Credit-moving actions are never undone; they are confirmed up front instead
+
+**Live Updates:**
+- Price tick: value flashes up or down for 600 ms with an arrow
+- Countdown chip: "Locks in 2d 4h", then minutes under 1 hour, then mm:ss under 10 minutes in a warning style; driven by server time
+- Status chip: label and colour cross-fade over 200 ms; screen readers hear "Bet locked"
+
+**Inputs:**
+- Prediction input: decimal keypad, steppers by the asset's tick size, live "% from current price"; on Open bets also "nearest pick $X away"
+- Stake chips: single-select; chips above the balance are disabled with "Need 150 more"
+
+**Reveal Moments:**
+- Lock (Sealed bets): picks fade in along the price axis, 80 ms apart
+- Result: ranked list animates in, winner row highlighted, credits count up over 800 ms; a small confetti burst only for the viewer's own win
+
+**Share:**
+- Native share sheet on phones (Web Share API); fallback copies the link and shows "Copied" for 2 seconds; QR code in a dialog
+
+**Motion and Haptics:**
+- Every animation has a `prefers-reduced-motion` fallback (no motion, same information)
+- 10 ms vibration on confirm (create, join) where the browser supports it; never on errors
+
+**Restraint by Design:**
+- No "so close!" messages on losses, no countdown pressure to buy credits, no celebration of other people's wins in a player's feed
+
+## 8. Edge Cases and Error Handling
+
+**Empty State Messaging:**
+- Home (new player): "No bets yet. Create your first bet or browse public bets."
+- Explore: "No open bets match these filters. Clear filters or create one."
+- My Bets (any tab): "Nothing here yet. Bets you create or join show up here."
+- Notifications: "You're all caught up."
+- Leaderboard, Accuracy: "Settle 5 bets to appear on the accuracy board."
+- Asset with no open bets: "No open bets on NVDA. Start one."
+- Asset search: "No assets match 'xyz'."
+
+**Form Validation:**
+- Validate on blur, then on every keystroke once a field has shown an error
+- Inline errors below fields; submit disabled until valid
+- Messages: "Enter a valid email", "Password needs 8+ characters and a number", "Usernames use 3–20 letters, numbers or underscores", "You must be 18 or older", "Enter a price between $X and $Y", "Pick at least $X away from $Y", "Title can be up to 60 characters"
+
+**Error Messages (switch on `code`, never on message text):**
+
+| Code | HTTP | UI response |
+|------|------|-------------|
+| `VALIDATION_FAILED` | 400 | Field-level messages from `details` |
+| `UNAUTHENTICATED` | 401 | Redirect to `/login?returnTo=...` |
+| `FORBIDDEN` | 403 | Explain why (Restricted with end date, or admin account) |
+| `NOT_FOUND` | 404 | "Bet not found or private" page (also used for private bets) |
+| `CONFLICT` | 409 | Refetch and explain what changed |
+| `BET_FULL`, `BET_LOCKED` | 409 | Read-only bet and similar public bets |
+| `ALREADY_CLAIMED` | 409 | "Next claim in 5h 12m" |
+| `PREDICTION_TOO_CLOSE` | 422 | Nearest valid values as tappable chips |
+| `PREDICTION_OUT_OF_BOUNDS` | 422 | Allowed range under the field |
+| `INSUFFICIENT_CREDITS` | 422 | "Get credits" link that returns to the flow |
+| `LIMIT_REACHED` | 422 | Which limit and when it resets |
+| `RATE_LIMITED` | 429 | "Too many tries. Wait 30 seconds." |
+| `INTERNAL`, `UNAVAILABLE` | 500, 503 | "Something went wrong. Try again." with Retry; banner if it persists |
+
+**Market Data and Settlement Edge Cases:**
+
+| Case | Handling |
+|------|----------|
+| Settlement date on a weekend or holiday | Use the last official close on or before that date; show the deciding session at creation and on the bet |
+| Early-close day (NYSE 1:00 PM ET on 27 Nov 2026, 24 Dec 2026, 26 Nov 2027) | Use that day's official close; countdown targets 1:00 PM ET |
+| Crypto trades 24x7 | Settle at the exact UTC time chosen; show it in local time (00:00 UTC = 05:30 IST) |
+| Time zones | Store UTC; show the viewer's zone with exchange time beside it ("4:00 PM ET · 2:30 AM IST") |
+| Stock split between creation and settlement | Divide every pick by the split ratio before ranking; show original and adjusted values |
+| Dividends | Ignored; the bet is on price alone (stated in the Rules panel) |
+| Merger, spin-off, delisting, ticker change, or halt for the whole deciding session | Void and refund every stake |
+| Price missing or late | Stay in Settling; move to the admin queue 2 hours after the expected time |
+| Price corrected after settlement | Inside the 24 h dispute window: re-settle with `REVERSAL` rows. After Final: no change |
+| Rounding | Integers only (price micro-units, whole credits); a tie means exactly equal distances |
+
+**Bet Mechanics Edge Cases:**
+
+| Case | Handling |
+|------|----------|
+| Exact tie | Split the pot; leftover credit to the earliest joiner among the tied |
+| Every Sealed pick identical | All tie; each player gets their stake back, shown as "Draw" |
+| Fewer than 2 entries at lock | Auto-cancel and refund |
+| Two players take the last spot together | First committed write wins; the other gets `BET_FULL` |
+| Creator wants out after someone joined | Not allowed; "Report a problem" instead |
+| Late joiner squeezing between visible picks | Public bets default to Sealed; entries lock 24 h before settlement |
+| Collusion or one person with several accounts | Cannot be stopped in the front end; reports flag it; 10-entry cap and Sealed picks reduce the payoff |
+| Creator deletes their account | Bet continues; entry shows "Deleted player" |
+| Player self-excludes with open entries | Entries settle and pay normally; no new actions |
+| Asset suspended with open bets | Existing bets continue unless an admin voids them |
+
+**Wallet Edge Cases:**
+- Balance changed in another tab before confirm → server re-checks → `INSUFFICIENT_CREDITS`; tabs share balance updates via `BroadcastChannel`
+- Daily claim from two tabs → second gets `ALREADY_CLAIMED`; idempotency prevents a double grant
+- Purchase URL opened while the flag is off → not-found page
+- Balance can never go negative: stakes are held at join and any write below zero is rejected
+
+**Protected Routes:**
+- Visitor on a protected route → Redirect to `/login?returnTo=<path>`
+- Signed-in player on `/`, `/login` or `/signup` → Redirect to `/home`
+- Unfinished onboarding → Redirect to `/onboarding`
+- Non-admin on `/admin/*` → Not-found page
+- Restricted player on `/bets/new` → Reason and end date instead of the wizard
+- Admin account on create or join → Controls hidden; API returns `FORBIDDEN`
+
+**Network and Client:**
+- Offline → Banner "You're offline. Showing saved data; actions are paused." Writes disabled
+- Reads retry twice with backoff; writes retry only with the same `Idempotency-Key`
+- One error boundary per route segment, so one failed panel does not blank the page
+- Back button after confirm → Success navigation uses `router.replace()`, so the form is not resubmitted
+- Wrong device clock → All countdowns use the server-time offset
+- Number formats → `Intl.NumberFormat` per locale; prices in USD with $; credits as whole numbers
+
+## 9. Performance and UX Considerations
+
+**Performance Budgets:**
+- Core Web Vitals "good" at the 75th percentile ([web.dev](https://web.dev/articles/vitals)): LCP 2.5 s or less, INP 200 ms or less, CLS 0.1 or less
+- First-load JavaScript per route: 170 KB gzipped or less (target)
+- API calls before Home is usable: 4 or fewer (target)
+- Tap targets: 44 x 44 px (house rule; the WCAG 2.2 AA minimum is 24 x 24 CSS px, [W3C](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html))
+
+**Pagination:**
+- Cursor pagination, 20 items per page, everywhere (never offset)
+- Infinite scroll with a "Load more" button fallback; virtualise lists past 100 rows
+
+**Lazy Loading:**
+- Chart library and QR generator load only on the pages that use them
+- Images via `next/image`; fonts via `next/font` (self-hosted, no layout shift)
+- Prefetch bet detail when its card scrolls into view
+- Asset search: 250 ms debounce
+
+**Polling and Caching (TanStack Query):**
+- Assets: `staleTime` 60 s
+- Quotes: poll every 5 s on asset and bet pages, 15 s on lists; one batched `GET /quotes?symbols=` per screen
+- Bet detail status: poll every 10 s; notification count: every 30 s
+- Wallet: refetch on every window focus
+- All polling pauses while the tab is hidden (Page Visibility API); later one server-sent-events stream replaces it
+- Identical in-flight requests are merged; requests abort when their component unmounts
+
+**Optimistic Updates:**
+- Only for low-risk actions (mark read, settings toggles, filters), with rollback and a toast on failure
+- Never for credit-moving actions
+
+**URL State Management:**
+- Filters, sort and tabs live in the query string; change them with `router.replace()` so history isn't cluttered
+- Parse query params on load to restore the view
+- Create-wizard draft lives in `sessionStorage`, not the URL
+
+**Rendering:**
+- Landing, how-it-works and legal pages are statically generated
+- Server Components by default; client components only where there is interaction
+- MSW runs only in the browser and in tests
+
+**Accessibility:**
+- Target WCAG 2.2 AA; colour never the only signal for up, down, win or loss
+- Every chart has a text twin (ranked list, price table)
+- Live prices are not announced on every tick; users can ask for the current value
+- Full keyboard use, visible focus, dialogs that trap and return focus
+
+**Mobile UX:**
+- Primary actions in the bottom third of the screen; key buttons stick to the bottom
+- Inputs use 16 px text, which stops iOS Safari zooming on focus (general knowledge)
+- Respect safe-area insets; follow the system light or dark theme
+- Installable web app manifest; offline shell shows cached data read-only
+
+**Responsible Play:**
+- Limits, cool-off and self-exclusion in Settings; a lower limit applies at once, a higher one after 24 hours
+- Dismissible "You've been here 60 minutes" reminder
+- Play-money notice at onboarding, on the wallet and in the footer
+
+**Backend-Ready Contracts:**
+- `Idempotency-Key` header on every write, so retries never double-charge
+- `version` on each bet, so concurrent joins and cancels fail cleanly with `CONFLICT`
+- Public lists and quotes contain no per-user data, so a CDN can cache them for a few seconds
+- Every response carries server time
+- In production, settlement is computed by the server; the client only displays it
+
+**Client Security:**
+- No secrets in the client bundle; player text (titles, notes) rendered as plain text, never HTML
+- Content-Security-Policy header set
+- Invite codes: 8 characters from a 32-character alphabet (about 1.1 trillion combinations); join endpoint rate-limited
+
+## 10. Implementation Checklist
+
+### Pages and Core Flows
+- [ ] Landing page, statically generated, with play-money notice above the fold
+- [ ] Sign up and log in with `returnTo`; onboarding with age check, terms and 1,000-credit grant
+- [ ] Home dashboard with independent section loading and the new-player state
+- [ ] Markets list and asset detail, with polling that pauses when hidden or when the market is closed
+- [ ] Create bet wizard (5 steps + review) with the deciding-session banner and saved draft
+- [ ] Bet detail with one component per status: Open, Locked, Settling, Settled, Cancelled, Voided
+- [ ] Invite landing with signed-out preview
+- [ ] Explore with URL filters and cursor pagination
+- [ ] My Bets tabs
+- [ ] Wallet and credit history; Get credits behind the purchase flag
+- [ ] Notifications, leaderboard, public profile
+- [ ] Settings with limits, cool-off and self-exclusion
+- [ ] Admin console: overview, settlement queue, bet detail, assets, users, audit log
+- [ ] System pages: not-found, per-segment error boundaries, offline banner, static pages
+- [ ] Lock, settlement and cancel-and-refund driven by the simulated clock
+
+### Components and Navigation
+- [ ] Scaffold: Next.js App Router, strict TypeScript, ESLint, Prettier, Tailwind CSS, path aliases
+- [ ] Design tokens (colour, type, spacing, radius) for light and dark themes
+- [ ] shadcn/ui primitives: Button, Input, Sheet, Dialog, Tabs, Toast, Tooltip
+- [ ] Bottom tab bar (mobile) and left rail (desktop); admin sidebar
+- [ ] Route guards: signed in, onboarding done, not Restricted, admin
+- [ ] Domain components: AssetPicker, PriceTicker, Sparkline, PriceChart (lazy), PredictionInput, StakeChips, CountdownChip, StatusChip, BetCard, EntriesList, StandingsChart, ResultCard, LedgerRow, ShareSheet, QRDialog
+- [ ] Global: Toaster, OfflineBanner, ErrorBoundary, Skeleton set, EmptyState
+- [ ] `can()` permission helper wired into every gated control
+- [ ] Auth state management and dev-panel role switch
+- [ ] Storybook stories for each domain component in each state
+
+### Mock Data and Services
+- [ ] `src/contracts`: Zod schemas and types for every endpoint in Section 6
+- [ ] `src/lib/http`: fetch wrapper, `ApiError`, `Idempotency-Key`, server-time offset, retry rules
+- [ ] `src/domain`: `computeSettlement`, `validatePrediction`, `decidingSession`, `adjustForSplits`, `nextStatus`, `can`
+- [ ] mock-users.json (50 players + 2 admins)
+- [ ] mock-assets.json (30 assets) and mock-calendars.json (NYSE 2026–2027 + 24x7)
+- [ ] price-generator.ts (seeded, about 1,000 points per asset)
+- [ ] mock-bets.json (120), mock-entries.json (about 450), mock-ledger.json (about 2,000)
+- [ ] mock-notifications.json and mock-credit-packs.json
+- [ ] Mock database with `localStorage` persistence, schema version and reset
+- [ ] MSW handlers for every mock service function
+- [ ] Simulated clock and job tick; dev panel (clock jumps, scenarios, role switch, forced errors, latency)
+- [ ] Feature flags, with `FEATURE_CREDIT_PURCHASE` off by default
+- [ ] TanStack Query hooks per feature with the polling and cache settings from Section 9
+- [ ] ESLint rule blocking mock imports outside `src/mocks` and tests
+
+### Testing
+- [ ] Unit: settlement maths, including ties, rounding leftovers, split adjustment and both worked examples from Section 1
+- [ ] Property-based (fast-check): the pot is always fully paid out or refunded; every winner has the minimum distance; ledger rows always sum to the balance
+- [ ] Unit: calendar resolves a 2 Jan 2027 stock bet to the 31 Dec 2026 close, and handles the 24 Dec 2026 early close
+- [ ] Component tests (Testing Library + MSW) for each page's loading, empty, error and success states
+- [ ] Contract tests: every MSW response parses with its Zod schema
+- [ ] End-to-end (Playwright) at 360 x 800 and 390 x 844: Flows 1 to 9
+- [ ] End-to-end with forced errors: last-spot race, not enough credits, conflict, offline
+- [ ] Protected route redirects for Visitor, Player, Restricted and Admin
+- [ ] Accessibility: axe checks in component and end-to-end runs; keyboard-only pass on the critical path
+- [ ] Performance: Lighthouse CI budgets from Section 9 on Landing, Home and Bet detail
+- [ ] Mobile responsiveness on phone, tablet and desktop widths
